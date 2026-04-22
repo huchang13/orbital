@@ -1,0 +1,742 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>ORBITAL</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&display=swap');
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    background: #050510;
+    overflow: hidden;
+    font-family: 'Space Mono', monospace;
+    color: #fff;
+    cursor: none;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+  }
+
+  canvas { display: block; }
+
+  #ui {
+    position: fixed;
+    top: 0; left: 0; right: 0; bottom: 0;
+    pointer-events: none;
+    z-index: 10;
+  }
+
+  #score {
+    position: absolute;
+    top: 30px; left: 50%;
+    transform: translateX(-50%);
+    font-size: 14px;
+    letter-spacing: 6px;
+    text-transform: uppercase;
+    color: rgba(255,255,255,0.6);
+  }
+
+  #score span {
+    color: #00f0ff;
+    font-size: 28px;
+    letter-spacing: 2px;
+    text-shadow: 0 0 20px rgba(0,240,255,0.5);
+  }
+
+  #high-score {
+    position: absolute;
+    top: 70px; left: 50%;
+    transform: translateX(-50%);
+    font-size: 11px;
+    letter-spacing: 4px;
+    color: rgba(255,204,0,0.5);
+  }
+
+  #overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    pointer-events: auto;
+    transition: opacity 0.6s ease;
+  }
+
+  #overlay.hidden { opacity: 0; pointer-events: none; }
+
+  #overlay h1 {
+    font-size: clamp(48px, 12vw, 96px);
+    font-weight: 700;
+    letter-spacing: 12px;
+    background: linear-gradient(135deg, #00f0ff, #ff00aa, #ffcc00);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+    filter: drop-shadow(0 0 40px rgba(0,240,255,0.3));
+    margin-bottom: 8px;
+  }
+
+  #overlay .subtitle {
+    font-size: 12px;
+    letter-spacing: 8px;
+    color: rgba(255,255,255,0.3);
+    margin-bottom: 50px;
+    text-transform: uppercase;
+  }
+
+  #overlay .prompt {
+    font-size: 13px;
+    letter-spacing: 4px;
+    color: rgba(255,255,255,0.5);
+    animation: pulse 2s ease-in-out infinite;
+  }
+
+  #overlay .final-score {
+    font-size: 20px;
+    letter-spacing: 6px;
+    color: #00f0ff;
+    margin-bottom: 30px;
+    text-shadow: 0 0 20px rgba(0,240,255,0.5);
+  }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 0.5; }
+    50% { opacity: 1; }
+  }
+
+  #vignette {
+    position: fixed;
+    inset: 0;
+    background: radial-gradient(ellipse at center, transparent 50%, rgba(5,5,16,0.8) 100%);
+    pointer-events: none;
+    z-index: 5;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="game"></canvas>
+<div id="vignette"></div>
+
+<div id="ui">
+  <div id="score">score <span id="score-val">0</span></div>
+  <div id="high-score">best <span id="best-val">0</span></div>
+
+  <div id="overlay">
+    <h1>ORBITAL</h1>
+    <div class="subtitle">survive the void</div>
+    <div class="prompt">HOLD TO ORBIT &mdash; RELEASE TO DRIFT</div>
+  </div>
+</div>
+
+<script>
+// ============================================================
+//  ORBITAL — A Neon Orbit Survival Game
+// ============================================================
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const overlay = document.getElementById('overlay');
+const scoreVal = document.getElementById('score-val');
+const bestVal = document.getElementById('best-val');
+
+let W, H, cx, cy, minDim;
+
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+  cx = W / 2;
+  cy = H / 2;
+  minDim = Math.min(W, H);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ---- Audio (procedural sound effects) ----
+const AudioCtx = window.AudioContext || window.webkitAudioContext;
+let audioCtx;
+
+function ensureAudio() {
+  if (!audioCtx) audioCtx = new AudioCtx();
+}
+
+function playTone(freq, duration, type = 'sine', vol = 0.08) {
+  if (!audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type;
+  osc.frequency.value = freq;
+  gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + duration);
+}
+
+function sfxCollect() { playTone(880, 0.15, 'sine', 0.06); setTimeout(() => playTone(1100, 0.12, 'sine', 0.04), 60); }
+function sfxDie() { playTone(120, 0.5, 'sawtooth', 0.1); playTone(80, 0.6, 'square', 0.06); }
+function sfxWave() { playTone(440, 0.1, 'sine', 0.04); }
+
+// ---- Color palette ----
+const COLORS = {
+  bg: '#050510',
+  cyan: '#00f0ff',
+  magenta: '#ff00aa',
+  gold: '#ffcc00',
+  white: '#ffffff',
+  danger: '#ff3355',
+  shield: '#00ff88',
+};
+
+// ---- Game state ----
+const STATE = { MENU: 0, PLAYING: 1, DEAD: 2 };
+let state = STATE.MENU;
+let score = 0;
+let highScore = parseInt(localStorage.getItem('orbital_best') || '0');
+bestVal.textContent = highScore;
+
+let holding = false;
+let mouse = { x: cx, y: cy };
+
+// Player
+const player = {
+  angle: 0,
+  radius: minDim * 0.2,
+  speed: 0.025,
+  targetRadius: minDim * 0.2,
+  minR: minDim * 0.06,
+  maxR: minDim * 0.38,
+  trail: [],
+  shield: 0,
+  alive: true,
+  size: 5,
+};
+
+// Entities
+let debris = [];
+let energy = [];
+let particles = [];
+let stars = [];
+let shockwaves = [];
+let time = 0;
+let difficulty = 1;
+let waveTimer = 0;
+let waveInterval = 180;
+
+// ---- Stars background ----
+function initStars() {
+  stars = [];
+  for (let i = 0; i < 200; i++) {
+    stars.push({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      r: Math.random() * 1.2 + 0.3,
+      a: Math.random() * 0.6 + 0.1,
+      twinkleSpeed: Math.random() * 0.02 + 0.005,
+      twinkleOffset: Math.random() * Math.PI * 2,
+    });
+  }
+}
+initStars();
+
+// ---- Input ----
+function onDown(e) {
+  ensureAudio();
+  e.preventDefault();
+  holding = true;
+  if (state === STATE.MENU) startGame();
+  else if (state === STATE.DEAD && time > 60) startGame();
+}
+
+function onUp(e) {
+  holding = false;
+}
+
+function onMove(e) {
+  if (e.touches) {
+    mouse.x = e.touches[0].clientX;
+    mouse.y = e.touches[0].clientY;
+  } else {
+    mouse.x = e.clientX;
+    mouse.y = e.clientY;
+  }
+}
+
+canvas.addEventListener('mousedown', onDown);
+canvas.addEventListener('mouseup', onUp);
+canvas.addEventListener('mousemove', onMove);
+canvas.addEventListener('touchstart', onDown, { passive: false });
+canvas.addEventListener('touchend', onUp);
+canvas.addEventListener('touchmove', onMove, { passive: false });
+
+// ---- Game logic ----
+function startGame() {
+  state = STATE.PLAYING;
+  score = 0;
+  time = 0;
+  difficulty = 1;
+  waveTimer = 0;
+  player.angle = 0;
+  player.radius = minDim * 0.2;
+  player.targetRadius = minDim * 0.2;
+  player.trail = [];
+  player.shield = 0;
+  player.alive = true;
+  player.size = 5;
+  debris = [];
+  energy = [];
+  particles = [];
+  shockwaves = [];
+  overlay.classList.add('hidden');
+  scoreVal.textContent = '0';
+}
+
+function die() {
+  if (!player.alive) return;
+  player.alive = false;
+  state = STATE.DEAD;
+  time = 0;
+  sfxDie();
+
+  // Death explosion
+  const px = cx + Math.cos(player.angle) * player.radius;
+  const py = cy + Math.sin(player.angle) * player.radius;
+  for (let i = 0; i < 60; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const sp = Math.random() * 4 + 1;
+    particles.push({
+      x: px, y: py,
+      vx: Math.cos(a) * sp,
+      vy: Math.sin(a) * sp,
+      life: 1,
+      decay: Math.random() * 0.015 + 0.008,
+      size: Math.random() * 3 + 1,
+      color: Math.random() > 0.5 ? COLORS.cyan : COLORS.magenta,
+    });
+  }
+  shockwaves.push({ x: px, y: py, r: 0, maxR: minDim * 0.4, life: 1, color: COLORS.danger });
+
+  if (score > highScore) {
+    highScore = score;
+    localStorage.setItem('orbital_best', highScore);
+    bestVal.textContent = highScore;
+  }
+
+  setTimeout(() => {
+    overlay.classList.remove('hidden');
+    overlay.innerHTML = `
+      <h1>ORBITAL</h1>
+      <div class="final-score">${score} POINTS</div>
+      <div class="prompt">HOLD TO TRY AGAIN</div>
+    `;
+  }, 800);
+}
+
+function spawnWave() {
+  const count = Math.floor(3 + difficulty * 1.5);
+  const type = Math.random();
+
+  if (type < 0.4) {
+    // Ring wave — debris from all directions
+    for (let i = 0; i < count; i++) {
+      const a = (Math.PI * 2 / count) * i + (Math.random() - 0.5) * 0.3;
+      const dist = minDim * 0.5 + Math.random() * minDim * 0.15;
+      debris.push({
+        x: cx + Math.cos(a) * dist,
+        y: cy + Math.sin(a) * dist,
+        vx: -Math.cos(a) * (1.2 + difficulty * 0.3),
+        vy: -Math.sin(a) * (1.2 + difficulty * 0.3),
+        size: Math.random() * 4 + 3,
+        rotation: Math.random() * Math.PI * 2,
+        rotSpeed: (Math.random() - 0.5) * 0.1,
+        sides: Math.floor(Math.random() * 3) + 3,
+        color: COLORS.danger,
+      });
+    }
+  } else if (type < 0.7) {
+    // Stream — debris from one side
+    const angle = Math.random() * Math.PI * 2;
+    for (let i = 0; i < count + 2; i++) {
+      const spread = (Math.random() - 0.5) * 0.8;
+      const dist = minDim * 0.55;
+      debris.push({
+        x: cx + Math.cos(angle + spread) * dist,
+        y: cy + Math.sin(angle + spread) * dist,
+        vx: -Math.cos(angle) * (1.5 + difficulty * 0.4) + (Math.random() - 0.5) * 0.5,
+        vy: -Math.sin(angle) * (1.5 + difficulty * 0.4) + (Math.random() - 0.5) * 0.5,
+        size: Math.random() * 3 + 2,
+        rotation: 0,
+        rotSpeed: (Math.random() - 0.5) * 0.15,
+        sides: Math.floor(Math.random() * 3) + 3,
+        color: COLORS.danger,
+      });
+    }
+  } else {
+    // Spiral wave
+    for (let i = 0; i < count; i++) {
+      const a = (Math.PI * 2 / count) * i;
+      const dist = minDim * 0.5;
+      const tangent = a + Math.PI / 2;
+      debris.push({
+        x: cx + Math.cos(a) * dist,
+        y: cy + Math.sin(a) * dist,
+        vx: Math.cos(tangent) * (1 + difficulty * 0.2) - Math.cos(a) * 0.5,
+        vy: Math.sin(tangent) * (1 + difficulty * 0.2) - Math.sin(a) * 0.5,
+        size: Math.random() * 3 + 2,
+        rotation: 0,
+        rotSpeed: 0.08,
+        sides: Math.floor(Math.random() * 3) + 3,
+        color: COLORS.magenta,
+      });
+    }
+  }
+
+  // Spawn energy orb
+  if (Math.random() < 0.6) {
+    const ea = Math.random() * Math.PI * 2;
+    const er = minDim * 0.1 + Math.random() * minDim * 0.25;
+    energy.push({
+      x: cx + Math.cos(ea) * er,
+      y: cy + Math.sin(ea) * er,
+      size: 6,
+      pulse: 0,
+      collected: false,
+    });
+  }
+
+  sfxWave();
+}
+
+function update() {
+  time++;
+
+  if (state === STATE.PLAYING) {
+    difficulty = 1 + score / 200;
+    waveInterval = Math.max(60, 180 - difficulty * 15);
+
+    // Player orbital motion
+    player.speed = 0.025 + difficulty * 0.002;
+    player.angle += player.speed;
+
+    // Radius control
+    if (holding) {
+      player.targetRadius = player.minR;
+    } else {
+      player.targetRadius = player.maxR;
+    }
+    player.radius += (player.targetRadius - player.radius) * 0.06;
+
+    // Trail
+    const px = cx + Math.cos(player.angle) * player.radius;
+    const py = cy + Math.sin(player.angle) * player.radius;
+    player.trail.unshift({ x: px, y: py, life: 1 });
+    if (player.trail.length > 40) player.trail.pop();
+    for (let t of player.trail) t.life -= 0.025;
+    player.trail = player.trail.filter(t => t.life > 0);
+
+    // Spawn ambient particles from player
+    if (time % 3 === 0) {
+      const ta = player.angle + Math.PI + (Math.random() - 0.5) * 0.8;
+      particles.push({
+        x: px + (Math.random() - 0.5) * 4,
+        y: py + (Math.random() - 0.5) * 4,
+        vx: Math.cos(ta) * (Math.random() * 1.5 + 0.5),
+        vy: Math.sin(ta) * (Math.random() * 1.5 + 0.5),
+        life: 1,
+        decay: Math.random() * 0.02 + 0.01,
+        size: Math.random() * 2 + 0.5,
+        color: COLORS.cyan,
+      });
+    }
+
+    // Shield decay
+    if (player.shield > 0) player.shield -= 0.005;
+
+    // Score from survival
+    if (time % 10 === 0) {
+      score++;
+      scoreVal.textContent = score;
+    }
+
+    // Wave spawning
+    waveTimer++;
+    if (waveTimer >= waveInterval) {
+      waveTimer = 0;
+      spawnWave();
+    }
+
+    // Update debris
+    for (let d of debris) {
+      d.x += d.vx;
+      d.y += d.vy;
+      d.rotation += d.rotSpeed;
+    }
+
+    // Collision detection
+    for (let d of debris) {
+      const dx = d.x - px;
+      const dy = d.y - py;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < d.size + player.size + 2) {
+        if (player.shield > 0) {
+          player.shield = 0;
+          d.dead = true;
+          score += 10;
+          scoreVal.textContent = score;
+          shockwaves.push({ x: d.x, y: d.y, r: 0, maxR: 40, life: 1, color: COLORS.shield });
+          for (let i = 0; i < 15; i++) {
+            const a = Math.random() * Math.PI * 2;
+            particles.push({
+              x: d.x, y: d.y,
+              vx: Math.cos(a) * 2, vy: Math.sin(a) * 2,
+              life: 1, decay: 0.03, size: 2, color: COLORS.shield,
+            });
+          }
+        } else {
+          die();
+        }
+        break;
+      }
+    }
+
+    debris = debris.filter(d => {
+      if (d.dead) return false;
+      const dx = d.x - cx, dy = d.y - cy;
+      return Math.sqrt(dx*dx + dy*dy) < minDim * 0.7;
+    });
+
+    // Update energy
+    for (let e of energy) {
+      e.pulse += 0.05;
+      const dx = e.x - px;
+      const dy = e.y - py;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < e.size + player.size + 8 && !e.collected) {
+        e.collected = true;
+        score += 25;
+        scoreVal.textContent = score;
+        player.shield = 1;
+        sfxCollect();
+        shockwaves.push({ x: e.x, y: e.y, r: 0, maxR: 50, life: 1, color: COLORS.gold });
+        for (let i = 0; i < 20; i++) {
+          const a = Math.random() * Math.PI * 2;
+          particles.push({
+            x: e.x, y: e.y,
+            vx: Math.cos(a) * 2.5, vy: Math.sin(a) * 2.5,
+            life: 1, decay: 0.02, size: 2, color: COLORS.gold,
+          });
+        }
+      }
+    }
+    energy = energy.filter(e => !e.collected);
+
+    // Central star pulse particles
+    if (time % 20 === 0) {
+      const a = Math.random() * Math.PI * 2;
+      const r = minDim * 0.03;
+      particles.push({
+        x: cx + Math.cos(a) * r,
+        y: cy + Math.sin(a) * r,
+        vx: Math.cos(a) * 0.5,
+        vy: Math.sin(a) * 0.5,
+        life: 1,
+        decay: 0.015,
+        size: Math.random() * 2 + 1,
+        color: COLORS.gold,
+      });
+    }
+  }
+
+  // Update particles (always)
+  for (let p of particles) {
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vx *= 0.98;
+    p.vy *= 0.98;
+    p.life -= p.decay;
+  }
+  particles = particles.filter(p => p.life > 0);
+
+  // Update shockwaves
+  for (let s of shockwaves) {
+    s.r += (s.maxR - s.r) * 0.08;
+    s.life -= 0.02;
+  }
+  shockwaves = shockwaves.filter(s => s.life > 0);
+}
+
+// ---- Rendering ----
+function draw() {
+  // Clear with slight fade for motion blur effect
+  ctx.fillStyle = 'rgba(5, 5, 16, 0.85)';
+  ctx.fillRect(0, 0, W, H);
+
+  // Stars
+  for (let s of stars) {
+    const twinkle = Math.sin(time * s.twinkleSpeed + s.twinkleOffset) * 0.3 + 0.7;
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255,255,255,${s.a * twinkle})`;
+    ctx.fill();
+  }
+
+  // Central star
+  const starPulse = Math.sin(time * 0.03) * 0.15 + 0.85;
+  const starR = minDim * 0.025 * starPulse;
+
+  // Outer glow
+  const grd = ctx.createRadialGradient(cx, cy, 0, cx, cy, starR * 8);
+  grd.addColorStop(0, 'rgba(255, 204, 0, 0.15)');
+  grd.addColorStop(0.5, 'rgba(255, 0, 170, 0.05)');
+  grd.addColorStop(1, 'transparent');
+  ctx.beginPath();
+  ctx.arc(cx, cy, starR * 8, 0, Math.PI * 2);
+  ctx.fillStyle = grd;
+  ctx.fill();
+
+  // Core
+  ctx.beginPath();
+  ctx.arc(cx, cy, starR, 0, Math.PI * 2);
+  ctx.fillStyle = COLORS.gold;
+  ctx.shadowColor = COLORS.gold;
+  ctx.shadowBlur = 30;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // Inner ring
+  ctx.beginPath();
+  ctx.arc(cx, cy, minDim * 0.06, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(255, 204, 0, 0.1)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Outer ring
+  ctx.beginPath();
+  ctx.arc(cx, cy, minDim * 0.38, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(0, 240, 255, 0.05)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Shockwaves
+  for (let s of shockwaves) {
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.strokeStyle = s.color + Math.floor(s.life * 255).toString(16).padStart(2, '0');
+    ctx.lineWidth = 2 * s.life;
+    ctx.stroke();
+  }
+
+  // Debris
+  for (let d of debris) {
+    ctx.save();
+    ctx.translate(d.x, d.y);
+    ctx.rotate(d.rotation);
+
+    ctx.shadowColor = d.color;
+    ctx.shadowBlur = 10;
+    ctx.strokeStyle = d.color;
+    ctx.lineWidth = 1.5;
+
+    ctx.beginPath();
+    for (let i = 0; i < d.sides; i++) {
+      const a = (Math.PI * 2 / d.sides) * i;
+      const px = Math.cos(a) * d.size;
+      const py = Math.sin(a) * d.size;
+      i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.stroke();
+
+    ctx.shadowBlur = 0;
+    ctx.restore();
+  }
+
+  // Energy orbs
+  for (let e of energy) {
+    const p = Math.sin(e.pulse) * 0.3 + 0.7;
+    const r = e.size * p;
+
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, r * 3, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255, 204, 0, 0.1)';
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, r, 0, Math.PI * 2);
+    ctx.fillStyle = COLORS.gold;
+    ctx.shadowColor = COLORS.gold;
+    ctx.shadowBlur = 20;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  // Particles
+  for (let p of particles) {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2);
+    ctx.fillStyle = p.color;
+    ctx.globalAlpha = p.life * 0.8;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // Player
+  if (player.alive && state !== STATE.DEAD) {
+    const px = cx + Math.cos(player.angle) * player.radius;
+    const py = cy + Math.sin(player.angle) * player.radius;
+
+    // Trail
+    for (let i = 0; i < player.trail.length; i++) {
+      const t = player.trail[i];
+      const alpha = t.life * 0.4;
+      const size = player.size * t.life;
+      ctx.beginPath();
+      ctx.arc(t.x, t.y, size, 0, Math.PI * 2);
+      ctx.fillStyle = player.shield > 0 ? COLORS.shield : COLORS.cyan;
+      ctx.globalAlpha = alpha;
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // Player glow
+    ctx.beginPath();
+    ctx.arc(px, py, player.size * 4, 0, Math.PI * 2);
+    ctx.fillStyle = player.shield > 0 ? 'rgba(0,255,136,0.1)' : 'rgba(0,240,255,0.1)';
+    ctx.fill();
+
+    // Player core
+    ctx.beginPath();
+    ctx.arc(px, py, player.size, 0, Math.PI * 2);
+    ctx.fillStyle = player.shield > 0 ? COLORS.shield : COLORS.cyan;
+    ctx.shadowColor = player.shield > 0 ? COLORS.shield : COLORS.cyan;
+    ctx.shadowBlur = 25;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    // Shield ring
+    if (player.shield > 0) {
+      ctx.beginPath();
+      ctx.arc(px, py, player.size + 8, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(0,255,136,${player.shield * 0.5})`;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+  }
+}
+
+// ---- Main loop ----
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+loop();
+</script>
+</body>
+</html>
